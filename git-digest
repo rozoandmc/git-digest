@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Summarize git activity across a directory of repositories.
+
+No third-party dependencies: only Python 3 and the git CLI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+DEFAULT_DEPTH = 3
+DEFAULT_SINCE = "30 days ago"
+
+SKIP_DIRS = frozenset({
+    ".git",
+    ".direnv",
+    ".venv",
+    ".tox",
+    "__pycache__",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "vendor",
+})
+
+FIELD_SEP = "\x1f"
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+class GitError(Exception):
+    """Raised when a git command fails."""
+
+
+@dataclass(frozen=True)
+class Commit:
+    sha: str
+    date: str
+    author: str
+    subject: str
+    additions: int = 0
+    deletions: int = 0
+    files: int = 0
+
+
+@dataclass
+class RepoDigest:
+    name: str
+    path: str
+    commits: list[Commit] = field(default_factory=list)
+    dirty: bool = False
+    error: str | None = None
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="git-digest",
+        description="Summarize recent git activity across a directory of repositories.",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="root directory to scan",
+    )
+    parser.add_argument(
+        "-s", "--since",
+        default=DEFAULT_SINCE,
+        metavar="DATE",
+        help="start date in git syntax (e.g. '7 days ago', '2026-01-01'), or 'all'",
+    )
+    parser.add_argument(
+        "-u", "--until",
+        default=None,
+        metavar="DATE",
+        help="end date in git syntax (default: now)",
+    )
+    parser.add_argument(
+        "-a", "--author",
+        default=None,
+        metavar="PATTERN",
+        help="filter commits by author (regular expression)",
+    )
+    parser.add_argument(
+        "-b", "--branch",
+        default="HEAD",
+        metavar="REF",
+        help="branch or ref to inspect",
+    )
+    parser.add_argument(
+        "-A", "--all-branches",
+        action="store_true",
+        help="inspect all refs instead of just the current branch",
+    )
+    parser.add_argument(
+        "--merges",
+        action="store_true",
+        help="include merge commits (excluded by default)",
+    )
+    parser.add_argument(
+        "-f", "--format",
+        choices=("text", "markdown"),
+        default="text",
+        help="output format",
+    )
+    parser.add_argument(
+        "-g", "--group",
+        choices=("repo", "day"),
+        default="repo",
+        help="group commits by repository or by date",
+    )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="include insertion/deletion counts",
+    )
+    parser.add_argument(
+        "--dirty",
+        action="store_true",
+        help="flag repositories with uncommitted changes",
+    )
+    parser.add_argument(
+        "-d", "--depth",
+        type=int,
+        default=DEFAULT_DEPTH,
+        metavar="N",
+        help="maximum directory depth to descend from PATH (default: 3)",
+    )
+    parser.add_argument(
+        "--skip",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="additional directory name to skip (repeatable)",
+    )
+    parser.add_argument(
+        "--max-commits",
+        type=int,
+        default=0,
+        metavar="N",
+        help="limit commits per repository (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help="per-repository git command timeout, 0 = unlimited (default: 30)",
+    )
+
+    args = parser.parse_args(argv)
+    if args.depth < 0:
+        parser.error("--depth must be >= 0")
+    if args.max_commits < 0:
+        parser.error("--max-commits must be >= 0")
+    if args.timeout < 0:
+        parser.error("--timeout must be >= 0")
+    return args
+
+
+def run_git(repo: str, *git_args: str, env: dict[str, str] | None = None,
+            timeout: float = 30.0) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, *git_args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=env,
+            timeout=timeout or None,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitError(f"git command timed out after {timeout:g}s") from exc
+    except OSError as exc:
+        raise GitError(f"cannot run git: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip().splitlines()
+        message = detail[0] if detail else f"git exited with status {proc.returncode}"
+        raise GitError(message)
+    return proc.stdout
+
+
+def is_repo(path: str) -> bool:
+    return os.path.exists(os.path.join(path, ".git"))
+
+
+def find_repos(root: str, max_depth: int = DEFAULT_DEPTH,
+               extra_skip: list[str] | None = None) -> list[tuple[str, str]]:
+    """Return (name, path) pairs for git repositories under root."""
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        return []
+
+    skip = set(SKIP_DIRS)
+    if extra_skip:
+        skip.update(extra_skip)
+
+    found: list[tuple[str, str]] = []
+
+    def walk(directory: str, depth: int) -> None:
+        try:
+            with os.scandir(directory) as entries:
+                children = sorted(entries, key=lambda e: e.name)
+        except OSError:
+            return
+
+        for entry in children:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.name in skip or entry.name.startswith("."):
+                continue
+            path = entry.path
+            if is_repo(path):
+                found.append((entry.name, path))
+                # Do not descend into a repository: nested repos are usually
+                # submodules or vendored checkouts and would double-count.
+                continue
+            if depth < max_depth:
+                walk(path, depth + 1)
+
+    walk(root, 0)
+    return found
+
+
+def log_revs(args: argparse.Namespace) -> list[str]:
+    revs: list[str] = []
+    if args.all_branches:
+        revs.append("--all")
+    else:
+        revs.append(args.branch)
+    if args.max_commits:
+        revs.append(f"-n{args.max_commits}")
+    if args.since.lower() != "all":
+        revs.append(f"--since={args.since}")
+    if args.until:
+        revs.append(f"--until={args.until}")
+    if args.author:
+        revs.append(f"--author={args.author}")
+    if not args.merges:
+        revs.append("--no-merges")
+    return revs
+
+
+def collect_commits(repo_path: str, revs: list[str],
+                    timeout: float = 30.0) -> list[Commit]:
+    fmt = f"%H{FIELD_SEP}%ad{FIELD_SEP}%an{FIELD_SEP}%s"
+    out = run_git(repo_path, "log", "--date=short", f"--format={fmt}", *revs,
+                  timeout=timeout)
+    commits: list[Commit] = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(FIELD_SEP, 3)
+        if len(parts) != 4:
+            continue
+        sha, date, author, subject = parts
+        commits.append(Commit(sha=sha, date=date, author=author, subject=subject))
+    return commits
+
+
+def collect_stats(repo_path: str, revs: list[str],
+                  timeout: float = 30.0) -> dict[str, tuple[int, int, int]]:
+    """Map commit sha -> (additions, deletions, files touched)."""
+    out = run_git(repo_path, "log", "--numstat", "--format=%H", *revs,
+                  timeout=timeout)
+    stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    current: str | None = None
+    for line in out.splitlines():
+        if not line:
+            continue
+        if SHA_RE.match(line):
+            current = line
+            continue
+        if current is None:
+            continue
+        fields = line.split("\t", 2)
+        if len(fields) != 3:
+            continue
+        added, deleted, _path = fields
+        stats[current][2] += 1
+        if added.isdigit():
+            stats[current][0] += int(added)
+        if deleted.isdigit():
+            stats[current][1] += int(deleted)
+    return {sha: tuple(values) for sha, values in stats.items()}  # type: ignore[arg-type]
+
+
+def digest_repo(name: str, path: str, args: argparse.Namespace,
+                revs: list[str]) -> RepoDigest:
+    result = RepoDigest(name=name, path=path)
+    try:
+        result.commits = collect_commits(path, revs, args.timeout)
+        if args.stats and result.commits:
+            stats = collect_stats(path, revs, args.timeout)
+            result.commits = [
+                Commit(
+                    c.sha, c.date, c.author, c.subject,
+                    *stats.get(c.sha, (0, 0, 0)),
+                )
+                for c in result.commits
+            ]
+        if args.dirty:
+            result.dirty = bool(
+                run_git(path, "status", "--porcelain", timeout=args.timeout).strip()
+            )
+    except GitError as exc:
+        result.error = str(exc)
+    return result
+
+
+def totals(digests: list[RepoDigest]) -> tuple[int, int, int, int]:
+    commits = sum(len(d.commits) for d in digests)
+    added = sum(c.additions for d in digests for c in d.commits)
+    deleted = sum(c.deletions for d in digests for c in d.commits)
+    active = sum(1 for d in digests if d.commits)
+    return commits, added, deleted, active
+
+
+def repo_label(repo: RepoDigest, args: argparse.Namespace) -> str:
+    label = repo.name
+    extras: list[str] = []
+    if args.stats:
+        added = sum(c.additions for c in repo.commits)
+        deleted = sum(c.deletions for c in repo.commits)
+        extras.append(f"+{added}/-{deleted}")
+    if args.dirty and repo.dirty:
+        extras.append("dirty")
+    if extras:
+        label += "  [" + ", ".join(extras) + "]"
+    return label
+
+
+def render_text(root: str, digests: list[RepoDigest],
+                args: argparse.Namespace) -> str:
+    since = "all history" if args.since.lower() == "all" else args.since
+    out = [f"Git digest for {root}", f"Window: since {since}"
+           + (f", until {args.until}" if args.until else "")]
+
+    errors = [d for d in digests if d.error]
+    out.append("")
+    if args.group == "repo":
+        for repo in digests:
+            if repo.error:
+                out.append(f"{repo.name}: error: {repo.error}")
+                continue
+            if not repo.commits and not (args.dirty and repo.dirty):
+                continue
+            out.append(repo_label(repo, args))
+            for c in repo.commits:
+                line = f"  {c.date}  {c.author:<20} {c.subject}"
+                if args.stats:
+                    line += f"  (+{c.additions}/-{c.deletions})"
+                out.append(line.rstrip())
+            if args.dirty and repo.dirty:
+                out.append("  (uncommitted changes)")
+            out.append("")
+    else:
+        by_day: dict[str, list[tuple[RepoDigest, Commit]]] = defaultdict(list)
+        for repo in digests:
+            for c in repo.commits:
+                by_day[c.date].append((repo, c))
+        for date in sorted(by_day, reverse=True):
+            out.append(date)
+            for repo, c in by_day[date]:
+                line = f"  {repo.name:<20} {c.author:<20} {c.subject}"
+                if args.stats:
+                    line += f"  (+{c.additions}/-{c.deletions})"
+                out.append(line.rstrip())
+            out.append("")
+
+    commits, added, deleted, active = totals(digests)
+    summary = f"Total: {commits} commit{'s' if commits != 1 else ''} across {active} repositor{'y' if active == 1 else 'ies'}"
+    if args.stats:
+        summary += f", +{added}/-{deleted}"
+    if errors:
+        summary += f" ({len(errors)} repo(s) had errors)"
+    out.append("-" * min(len(summary), 72))
+    out.append(summary)
+    return "\n".join(out).rstrip() + "\n"
+
+
+def render_markdown(root: str, digests: list[RepoDigest],
+                    args: argparse.Namespace) -> str:
+    since = "all history" if args.since.lower() == "all" else args.since
+    out = [
+        "# Git Digest",
+        "",
+        f"Root: `{root}`  ",
+        f"Window: since {since}"
+        + (f", until {args.until}" if args.until else "") + "  ",
+    ]
+    commits, added, deleted, active = totals(digests)
+    out[-1] += f"{commits} commits across {active} repositories"
+    if args.stats:
+        out[-1] += f" (+{added}/-{deleted})"
+    out.append("")
+
+    if args.group == "repo":
+        for repo in digests:
+            if repo.error:
+                out.append(f"## {repo.name} (error: {repo.error})")
+                out.append("")
+                continue
+            if not repo.commits and not (args.dirty and repo.dirty):
+                continue
+            header = f"## {repo.name}"
+            if args.stats:
+                header += f" (+{sum(c.additions for c in repo.commits)}/-{sum(c.deletions for c in repo.commits)})"
+            out.append(header)
+            out.append("")
+            for c in repo.commits:
+                line = f"- {c.date} — {c.subject} ({c.author})"
+                if args.stats:
+                    line += f" `+{c.additions}/-{c.deletions}`"
+                out.append(line)
+            if args.dirty and repo.dirty:
+                out.append("- _uncommitted changes_")
+            out.append("")
+    else:
+        by_day: dict[str, list[tuple[RepoDigest, Commit]]] = defaultdict(list)
+        for repo in digests:
+            for c in repo.commits:
+                by_day[c.date].append((repo, c))
+        for date in sorted(by_day, reverse=True):
+            out.append(f"## {date}")
+            out.append("")
+            for repo, c in by_day[date]:
+                line = f"- `{repo.name}` {c.subject} ({c.author})"
+                if args.stats:
+                    line += f" `+{c.additions}/-{c.deletions}`"
+                out.append(line)
+            out.append("")
+
+    return "\n".join(out).rstrip() + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    root = os.path.abspath(args.path)
+    if not os.path.isdir(root):
+        print(f"git-digest: not a directory: {args.path}", file=sys.stderr)
+        return 2
+
+    repos = find_repos(root, args.depth, args.skip)
+    if not repos:
+        print(f"git-digest: no git repositories found under {root}", file=sys.stderr)
+        return 1
+
+    revs = log_revs(args)
+    digests = [digest_repo(name, path, args, revs) for name, path in repos]
+
+    render = render_markdown if args.format == "markdown" else render_text
+    sys.stdout.write(render(root, digests, args))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
